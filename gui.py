@@ -27,6 +27,7 @@ import queue
 import threading
 import time
 import tkinter as tk
+from copy import deepcopy
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Dict, List, Optional, Tuple
@@ -277,8 +278,10 @@ class App(tk.Tk):
         self._run_thread: Optional[threading.Thread] = None
         self._log_queue: queue.Queue = queue.Queue()
         self._start_time: Optional[float] = None
+        self._closing = False
 
         self._setup_window()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._build_ui()
         self._poll_log_queue()
 
@@ -592,13 +595,10 @@ class App(tk.Tk):
         self._preview_tree.pack(fill="x")
         self._apply_treeview_style()
 
-        preview_btn = StyledButton(
-            prev_sec.body, "Generate Preview",
-            command=self._generate_preview,
-            color=c["accent2"], width=160, height=32,
-            bg=c["surface"],
-        )
+        preview_btn = ttk.Button(prev_sec.body, text="Generate Preview", command=self._generate_preview)
         preview_btn.pack(anchor="w", pady=(8, 0))
+        tk.Label(prev_sec.body, text="Category preview only. A query or concurrent moves can change destinations.",
+                 font=F_SMALL, fg=c["text_dim"], bg=c["surface"]).pack(anchor="w")
 
         # ── Progress section ──────────────────────────────────────────────
         prog_sec = SectionFrame(body, "⏱  Progress", c)
@@ -629,28 +629,13 @@ class App(tk.Tk):
         btn_row2 = tk.Frame(ctrl_sec.body, bg=c["surface"])
         btn_row2.pack(fill="x")
 
-        self._btn_run = StyledButton(
-            btn_row2, "▶ Run",
-            command=self._run_organizer,
-            color=c["success"], width=120, height=38,
-            bg=c["surface"],
-        )
+        self._btn_run = ttk.Button(btn_row2, text="Run", command=self._run_organizer)
         self._btn_run.pack(side="left", padx=(0, 8))
 
-        self._btn_pause = StyledButton(
-            btn_row2, "⏸ Pause",
-            command=self._pause_organizer,
-            color=c["warning"], text_color="#1a1a1a", width=110, height=38,
-            bg=c["surface"],
-        )
+        self._btn_pause = ttk.Button(btn_row2, text="Pause", command=self._pause_organizer, state="disabled")
         self._btn_pause.pack(side="left", padx=(0, 8))
 
-        self._btn_cancel = StyledButton(
-            btn_row2, "✕ Cancel",
-            command=self._cancel_organizer,
-            color=c["error"], width=110, height=38,
-            bg=c["surface"],
-        )
+        self._btn_cancel = ttk.Button(btn_row2, text="Cancel", command=self._cancel_organizer, state="disabled")
         self._btn_cancel.pack(side="left")
 
         self._status_label = tk.Label(
@@ -972,25 +957,27 @@ class App(tk.Tk):
 
         self._apply_settings_to_config()
         organizer = FileOrganizer(self.config_data)
+        try:
+            preview = organizer.preview()
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Preview failed", str(exc), parent=self)
+            return
+        output_path = Path(output).resolve()
 
-        # Clear tree
-        for item in self._preview_tree.get_children():
-            self._preview_tree.delete(item)
-
-        for folder in folders:
-            preview = organizer.preview(folder, output)
-            for category, paths in sorted(preview.items()):
-                node = self._preview_tree.insert("", "end", text=f"  {category}",
-                                                 values=(f"{len(paths)} files",))
-                for p in paths[:20]:
-                    self._preview_tree.insert(node, "end", text="",
-                                              values=(Path(p).name,))
-                if len(paths) > 20:
-                    self._preview_tree.insert(node, "end", text="",
-                                              values=(f"… and {len(paths)-20} more",))
+        self._preview_tree.delete(*self._preview_tree.get_children())
+        if not preview:
+            self._preview_tree.insert("", "end", text="No eligible files")
+        for category, paths in sorted(preview.items()):
+            node = self._preview_tree.insert("", "end", text=f"  {category}",
+                                             values=(f"{len(paths)} files",))
+            for p in paths[:20]:
+                relative = Path(p).relative_to(output_path / category).as_posix()
+                self._preview_tree.insert(node, "end", text="", values=(relative,))
+            if len(paths) > 20:
+                self._preview_tree.insert(node, "end", text="", values=(f"… and {len(paths)-20} more",))
 
     def _run_organizer(self) -> None:
-        if self._run_thread and self._run_thread.is_alive():
+        if self._run_thread is not None:
             messagebox.showinfo("Already running", "A run is already in progress.")
             return
 
@@ -1005,47 +992,61 @@ class App(tk.Tk):
             return
 
         self._apply_settings_to_config()
-        self.config_data.output_folder = output
-
-        self._organizer = FileOrganizer(self.config_data)
-
+        organizer = self._organizer = FileOrganizer(deepcopy(self.config_data))
         query = self._query_var.get().strip()
-        if query:
-            self._organizer.set_query(query)
+
+        def run() -> None:
+            try:
+                if query:
+                    organizer.set_query(query)
+                completed = organizer.run(progress_cb=self._on_progress, log_cb=self._on_log)
+                status = ("Completed.", "success") if completed else ("Cancelled.", "warning")
+            except Exception as exc:
+                self._on_log("ERROR", f"Run failed: {exc}")
+                status = ("Run failed. See Log for details.", "error")
+            self._log_queue.put(("FINISHED", status))
 
         self._overall_var.set(0)
+        self._file_label.config(text="Scanning…")
+        self._eta_label.config(text="")
         self._start_time = time.time()
         self._status_label.config(text="Running…", fg=self._colors["warning"])
-
-        self._run_thread = threading.Thread(
-            target=self._organizer.run,
-            kwargs={
-                "progress_cb": self._on_progress,
-                "log_cb":      self._on_log,
-            },
-            daemon=True,
-        )
+        self._btn_run.state(["disabled"])
+        self._btn_pause.state(["!disabled"])
+        self._btn_cancel.state(["!disabled"])
+        self._run_thread = threading.Thread(target=run, daemon=True)
         self._run_thread.start()
-        self._switch_tab("log")
 
     def _pause_organizer(self) -> None:
         if not self._organizer:
             return
         if self._organizer.is_paused:
             self._organizer.resume()
-            self._btn_pause.text = "⏸ Pause"
-            self._btn_pause._draw(self._colors["warning"], "#1a1a1a")
+            self._btn_pause.config(text="Pause")
             self._status_label.config(text="Running…", fg=self._colors["warning"])
         else:
             self._organizer.pause()
-            self._btn_pause.text = "▶ Resume"
-            self._btn_pause._draw(self._colors["success"], "#ffffff")
-            self._status_label.config(text="Paused.", fg=self._colors["info"])
+            self._btn_pause.config(text="Resume")
+            self._status_label.config(text="Paused between moves.", fg=self._colors["info"])
 
     def _cancel_organizer(self) -> None:
         if self._organizer:
             self._organizer.cancel()
+            self._btn_pause.state(["disabled"])
+            self._btn_cancel.state(["disabled"])
             self._status_label.config(text="Cancelling…", fg=self._colors["error"])
+
+    def _on_close(self) -> None:
+        if not self._run_thread or not self._run_thread.is_alive():
+            self.destroy()
+        elif not self._closing and messagebox.askyesno(
+            "Cancel and close?", "Any move already started will finish before the window closes.", parent=self
+        ):
+            if self._run_thread is None:
+                self.destroy()
+            else:
+                self._closing = True
+                self._cancel_organizer()
 
     # Progress callback (called from worker thread → routed via queue)
     def _on_progress(self, current: int, total: int, filename: str) -> None:
@@ -1064,8 +1065,11 @@ class App(tk.Tk):
 
     # Poll the queue on the Tk event loop (safe UI updates)
     def _poll_log_queue(self) -> None:
-        while not self._log_queue.empty():
-            msg_type, payload = self._log_queue.get_nowait()
+        for _ in range(200):
+            try:
+                msg_type, payload = self._log_queue.get_nowait()
+            except queue.Empty:
+                break
             if msg_type == "LOG":
                 level, message = payload
                 self._append_log(level, message)
@@ -1076,10 +1080,18 @@ class App(tk.Tk):
                     text=f"[{current}/{total}]  {filename}"
                 )
                 self._eta_label.config(text=eta)
-                if current >= total:
-                    self._status_label.config(
-                        text="✓ Completed!", fg=self._colors["success"]
-                    )
+            elif msg_type == "FINISHED":
+                self._organizer = None
+                self._run_thread = None
+                if self._closing:
+                    self.destroy()
+                    return
+                text, color = payload
+                self._status_label.config(text=text, fg=self._colors[color])
+                self._eta_label.config(text="")
+                self._btn_run.state(["!disabled"])
+                self._btn_pause.config(text="Pause", state="disabled")
+                self._btn_cancel.state(["disabled"])
         self.after(100, self._poll_log_queue)
 
     def _append_log(self, level: str, message: str) -> None:
@@ -1178,6 +1190,8 @@ class App(tk.Tk):
 
     def _apply_settings_to_config(self) -> None:
         """Sync widget values into config_data."""
+        self.config_data.scan_folders = list(self._folder_listbox.get(0, "end"))
+        self.config_data.output_folder = self._output_var.get().strip()
         self.config_data.recursive            = self._recursive_var.get()
         self.config_data.enable_categorization= self._cat_var.get()
         self.config_data.sentence_model       = self._st_model_var.get().strip()
@@ -1200,6 +1214,9 @@ class App(tk.Tk):
     # ------------------------------------------------------------------
 
     def _toggle_theme(self) -> None:
+        if self._run_thread is not None:
+            messagebox.showinfo("Run in progress", "Change the theme after this run finishes.", parent=self)
+            return
         if self._colors is DARK:
             self.config_data.theme = "light"
             self._colors = LIGHT

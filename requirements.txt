@@ -2,18 +2,13 @@
 # Install with: pip install -r requirements.txt
 
 # ── Core NLP & embeddings ──────────────────────────────────────────────────
-spacy>=3.7,<4.0
+-r requirements-core.txt
 # After installing spacy, download the model:
 #   python -m spacy download en_core_web_sm
 sentence-transformers>=2.7,<4.0   # replaces fasttext; lightweight & GPU-capable
-scikit-learn>=1.4                  # cosine_similarity
-numpy>=1.24
+
 
 # ── Document extraction ────────────────────────────────────────────────────
-pdfplumber>=0.10                   # PDF text extraction
-python-docx>=1.1                   # .docx
-python-pptx>=0.6                   # .pptx
-pandas>=2.0                        # .xlsx, .csv
 openpyxl>=3.1                      # Excel engine for pandas
 
 # ── OCR & audio ───────────────────────────────────────────────────────────
@@ -23,7 +18,6 @@ moviepy>=1.0                       # video → audio extraction
 pillow>=10.0                       # PIL images for OCR fallback
 
 # ── Web / markup parsing ──────────────────────────────────────────────────
-beautifulsoup4>=4.12               # HTML parsing
 lxml>=5.0                          # fast XML / HTML parser backend
 
 # ── GPU acceleration (optional — CPU fallback if not installed) ────────────
