@@ -11,8 +11,9 @@ An intelligent, AI-powered file organiser that automatically sorts your files us
 - **Smart 3-step matching** — checks filename → start/end content snippet → full NLP (fast & accurate)
 - **20+ file formats** — PDF, DOCX, PPTX, XLSX, CSV, TXT, HTML, XML, JSON, images (OCR), audio & video (transcription)
 - **GPU acceleration** — CUDA support for EasyOCR, Whisper, and SentenceTransformer
-- **Safe file moves** — copy → verify size → delete original (no data loss)
-- **Pause / Resume / Cancel** — full run control from the GUI
+- **Safe file moves** — stage and verify the copy, then publish without replacing any existing name; remove the source only after publication
+- **Category preview** — see planned folders and collision suffixes without moving files
+- **Pause / Resume / Cancel** — stop new work from starting; a move already in progress finishes safely
 - **Dark & Light theme** — modern themed tkinter UI
 - **CLI mode** — run headless for automation/scripting
 
@@ -53,6 +54,12 @@ python run.py --cli \
   --output "C:\path\to\organised" \
   --query "financial reports invoices 2024"
 ```
+
+From the checkout's parent directory, `python -m Smart_File_Manager.run` also works.
+
+If a destination name is taken, the organiser tries `_1`, `_2`, and so on. The preview shares the run's category and exclusion rules but does not run semantic matching. Active queries, parallel workers, or changes to the destination can change exact paths. Files already inside the output tree are not scanned.
+
+Atomic publication uses no-replace rename on Windows and hard links on other platforms. If the destination filesystem does not support the required operation, the move fails and leaves its source in place.
 
 ---
 
@@ -123,7 +130,7 @@ Key settings:
 | `sentence_model` | `all-MiniLM-L6-v2` | HuggingFace embedding model |
 | `whisper_model_size` | `base` | Whisper model for audio/video |
 | `recursive` | `true` | Scan sub-folders |
-| `copy_then_delete` | `true` | Safe move strategy |
+| `preserve_structure` | `false` | Mirror source subfolders inside result categories |
 | `max_workers` | `4` | Parallel threads |
 
 ---
@@ -132,6 +139,15 @@ Key settings:
 
 - Python 3.10+
 - See [`requirements.txt`](requirements.txt) for full list
+
+### Tests
+
+```bash
+python -m pip install -r requirements-core.txt
+python -m unittest discover -s tests -v
+```
+
+Tests use temporary fixtures and do not download models. Use `xvfb-run -a` before the test command on headless Linux to include the native Tk tests.
 
 ### Optional (for GPU acceleration)
 ```bash
@@ -154,7 +170,9 @@ smart_file_manager/
 ├── utils.py         ← Logging, GPU detection, ML model singletons
 ├── logic.py         ← Core pipeline (scan → extract → match → move)
 ├── gui.py           ← tkinter GUI
-└── requirements.txt
+├── requirements.txt
+├── requirements-core.txt
+└── tests/
 ```
 
 ---

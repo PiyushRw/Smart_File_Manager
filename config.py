@@ -96,11 +96,7 @@ class AppConfig:
 
     # ---- File action ------------------------------------------------------
     copy_then_delete: bool = True
-    """
-    Safe move strategy:
-    copy to destination → verify → delete original.
-    Set to ``False`` to use shutil.move() directly (faster but less safe).
-    """
+    """Legacy configuration field; moves always use the verified safe strategy."""
 
     preserve_structure: bool = False
     """Mirror the original sub-folder structure inside each category folder."""

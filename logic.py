@@ -36,11 +36,11 @@ import logging
 import os
 import pickle
 import shutil
+import tempfile
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set
+from typing import Callable, Dict, Iterator, List, Optional, Set
 
 import numpy as np
 import pandas as pd
@@ -240,67 +240,42 @@ def build_match_text(
 # Safe file operation
 # ---------------------------------------------------------------------------
 
+def _destination_candidates(src: Path, dest_dir: Path) -> Iterator[Path]:
+    yield dest_dir / src.name
+    counter = 1
+    while True:
+        yield dest_dir / f"{src.stem}_{counter}{src.suffix}"
+        counter += 1
+
+
 def safe_copy_then_delete(src: str | Path, dest_dir: str | Path) -> Path:
-    """
-    Copy *src* to *dest_dir* and delete the original only after verification.
-
-    Strategy
-    --------
-    1. Create *dest_dir* (and parents) if needed.
-    2. If a file with the same name already exists in *dest_dir*, append a
-       numeric suffix (``file_1.ext``, ``file_2.ext``, …) to avoid overwriting.
-    3. Copy with ``shutil.copy2`` (preserves timestamps and metadata).
-    4. Compare source and destination file sizes.
-    5. Only if sizes match, remove the original with ``Path.unlink()``.
-    6. If verification fails, the partial copy is removed and an exception
-       is raised so the caller knows the source is still intact.
-
-    Parameters
-    ----------
-    src:
-        Source file path.
-    dest_dir:
-        Destination directory (created if absent).
-
-    Returns
-    -------
-    Path
-        The final destination path of the copied file.
-
-    Raises
-    ------
-    RuntimeError
-        If the copy-verification step fails (size mismatch).
-    """
+    """Stage and verify a copy, then publish it without replacing any path."""
     src = Path(src)
     dest_dir = Path(dest_dir)
+    if src.is_symlink() or not src.is_file():
+        raise ValueError(f"Not a regular source file: {src}")
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    # Resolve name conflicts
-    dest = dest_dir / src.name
-    if dest.exists():
-        stem, suffix = src.stem, src.suffix
-        counter = 1
-        while dest.exists():
-            dest = dest_dir / f"{stem}_{counter}{suffix}"
-            counter += 1
+    before = src.stat()
+    with tempfile.TemporaryDirectory(prefix=".sfm-", dir=dest_dir) as staging:
+        staged = Path(staging) / "copy"
+        shutil.copy2(src, staged)
+        after = src.stat()
+        if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != (
+            before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns
+        ) or staged.stat().st_size != before.st_size:
+            raise RuntimeError(f"Copy verification failed for '{src}'; source was not removed.")
 
-    logger.debug("Copying '%s' → '%s'", src.name, dest)
-    shutil.copy2(str(src), str(dest))
-
-    # Verify byte size before deleting source
-    src_size = src.stat().st_size
-    dest_size = dest.stat().st_size
-    if src_size != dest_size:
-        try:
-            dest.unlink()
-        except OSError:
-            pass
-        raise RuntimeError(
-            f"Copy verification failed for '{src.name}': "
-            f"source={src_size}B, destination={dest_size}B. "
-            "Source file has NOT been deleted."
-        )
+        for dest in _destination_candidates(src, dest_dir):
+            try:
+                # Windows rename never replaces; on POSIX a hard link claims the name atomically.
+                if os.name == "nt":
+                    staged.rename(dest)
+                else:
+                    os.link(staged, dest)
+                break
+            except FileExistsError:
+                continue
 
     src.unlink()
     logger.debug("Verified and removed original '%s'.", src.name)
@@ -332,6 +307,7 @@ class FileOrganizer:
         self.categorizer = FileCategorizer(config)
         self._db_path = Path(config.db_path)
         self._registry: pd.DataFrame = self._load_registry()
+        self._registry_lock = threading.Lock()
 
         # NLP state
         self._query_keywords: List[str] = []
@@ -375,85 +351,108 @@ class FileOrganizer:
         if not folder.is_dir():
             logger.warning("'%s' is not a directory — skipping.", folder)
             return []
-        if self.config.recursive:
-            return [p for p in folder.rglob("*") if p.is_file()]
-        return [p for p in folder.iterdir() if p.is_file()]
+        entries = folder.rglob("*") if self.config.recursive else folder.iterdir()
+        return sorted(p for p in entries if not p.is_symlink() and p.is_file())
+
+    def _scan(self, folders: List[str | Path], output: Path) -> Iterator[tuple[Path, Path]]:
+        seen: Set[Path] = set()
+        registry = self._db_path.resolve()
+        for folder in folders:
+            root = Path(folder).resolve()
+            if root.is_relative_to(output):
+                continue
+            for file_path in self.get_all_files(root):
+                resolved = file_path.resolve()
+                if (resolved in seen or resolved == registry or resolved.is_relative_to(output)
+                        or not resolved.is_relative_to(root)):
+                    continue
+                seen.add(resolved)
+                yield file_path, root
+
+    def _category_route(self, file_path: Path, root: Path) -> Optional[tuple[str, Path]]:
+        detected = self.categorizer.get_category(file_path)
+        if detected == "Excluded":
+            return None
+        supported = is_supported(file_path)
+        detected = detected if supported else "Other"
+        selected = self.config.selected_categories
+        if selected and detected not in selected:
+            return None
+        category = detected if self.config.enable_categorization or not supported else "Unsorted"
+        if Path(category).name != category or category in {"", ".."}:
+            raise ValueError(f"Invalid category folder: {category!r}")
+        folder = Path(category)
+        if self.config.preserve_structure:
+            folder /= file_path.relative_to(root).parent
+        return category, folder
 
     def preview(
         self,
-        scan_folder: str | Path,
-        output_folder: str | Path,
+        scan_folder: str | Path | None = None,
+        output_folder: str | Path | None = None,
     ) -> Dict[str, List[str]]:
-        """
-        Return the projected destination structure without moving files.
-
-        Returns
-        -------
-        Dict[str, List[str]]
-            Mapping of ``category → [destination paths …]``.
-        """
-        files = [str(f) for f in self.get_all_files(scan_folder)]
-        return self.categorizer.preview_structure(files, str(output_folder))
+        """Project category destinations without moving files or running NLP."""
+        folders: List[str | Path] = [scan_folder] if scan_folder is not None else list(self.config.scan_folders)
+        output = Path(output_folder or self.config.output_folder).resolve()
+        result: Dict[str, List[str]] = {}
+        planned: Set[Path] = set()
+        for file_path, root in self._scan(folders, output):
+            route = self._category_route(file_path, root)
+            if route is None:
+                continue
+            category, folder = route
+            dest_folder = output / folder
+            if not dest_folder.resolve().is_relative_to(output):
+                raise ValueError(f"Destination escapes output folder: {dest_folder}")
+            for dest in _destination_candidates(file_path, dest_folder):
+                if dest not in planned and not os.path.lexists(dest):
+                    planned.add(dest)
+                    result.setdefault(category, []).append(str(dest))
+                    break
+        return result
 
     def run(
         self,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
         log_cb: Optional[Callable[[str, str], None]] = None,
-    ) -> None:
+    ) -> bool:
         """
-        Run the full organisation pipeline.
-
-        ALL files are processed:
-          - Unsupported extensions  → ``output/Other/``
-          - Supported, unselected category → skipped (left in place)
-          - Supported, selected category → categorised ± keyword folder
-
-        Empty directories in the source folders are removed after the run.
+        Run the pipeline. Return False if cancelled, otherwise True.
+        Create a new FileOrganizer after cancellation.
         """
-        self._cancel_event.clear()
-
         def emit(level: str, msg: str) -> None:
             getattr(logger, level.lower(), logger.info)(msg)
             if log_cb:
                 log_cb(level, msg)
 
-        # Collect ALL files from configured source folders
-        all_files: List[Path] = []
-        for folder in self.config.scan_folders:
-            found = self.get_all_files(folder)
-            emit("INFO", f"Found {len(found)} files in '{folder}'.")
-            all_files.extend(found)
+        output_folder = Path(self.config.output_folder).resolve()
+        all_files = []
+        for item in self._scan(list(self.config.scan_folders), output_folder):
+            if self._cancel_event.is_set():
+                return False
+            all_files.append(item)
 
         total = len(all_files)
         emit("INFO", f"{total} total files to process.")
 
         if total == 0:
             emit("WARNING", "No files found. Nothing to do.")
-            return
-
-        output_folder = Path(self.config.output_folder)
+            return not self._cancel_event.is_set()
 
         # Submit all tasks to the thread pool
         with ThreadPoolExecutor(max_workers=self.config.max_workers) as pool:
             future_to_path = {
-                pool.submit(self._process_file, fp, output_folder, emit): fp
-                for fp in all_files
+                pool.submit(self._process_file, fp, root, output_folder, emit): fp
+                for fp, root in all_files
             }
 
             completed = 0
             for future in as_completed(future_to_path):
                 fp = future_to_path[future]
 
-                if self._cancel_event.is_set():
-                    emit("INFO", "Cancellation requested — stopping.")
-                    for pending in future_to_path:
-                        pending.cancel()
-                    break
-
-                self._pause_event.wait()
-
                 try:
-                    future.result()
+                    if not future.result():
+                        continue
                 except Exception as exc:
                     emit("ERROR", f"Unhandled error for '{fp.name}': {exc}")
 
@@ -462,20 +461,26 @@ class FileOrganizer:
                     progress_cb(completed, total, fp.name)
 
         self._save_registry()
-        emit("INFO", f"Finished. {completed}/{total} files processed. Registry saved.")
+        if self._cancel_event.is_set():
+            emit("INFO", f"Cancelled. {completed}/{total} files processed.")
+            return False
+        emit("INFO", f"Finished. {completed}/{total} files processed.")
 
         # Clean up empty directories in source folders
-        removed = self._cleanup_empty_dirs(self.config.scan_folders)
+        removed = self._cleanup_empty_dirs(self.config.scan_folders, output_folder)
         if removed:
             emit("INFO", f"Removed {removed} empty folder(s) from source.")
+        return not self._cancel_event.is_set()
 
     # ------------------------------------------------------------------
     # Controls (called from GUI thread)
     # ------------------------------------------------------------------
 
     def pause(self) -> None:
-        """Pause processing after the current batch of futures completes."""
+        """Pause before starting another file or moving another source."""
         self._pause_event.clear()
+        if self._cancel_event.is_set():
+            self._pause_event.set()
         logger.info("Processing paused.")
 
     def resume(self) -> None:
@@ -493,6 +498,10 @@ class FileOrganizer:
     def is_paused(self) -> bool:
         return not self._pause_event.is_set()
 
+    def _may_process(self) -> bool:
+        self._pause_event.wait()
+        return not self._cancel_event.is_set()
+
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
@@ -500,60 +509,25 @@ class FileOrganizer:
     def _process_file(
         self,
         file_path: Path,
+        root: Path,
         output_folder: Path,
         emit: Callable[[str, str], None],
-    ) -> None:
-        """
-        Classify and move a single file.
-
-        Routing rules
-        -------------
-        1. Unsupported extension           → ``output/Other/``
-        2. Category not in selected list   → skip (left in place)
-        3. Semantic keyword match          → ``output/<keyword>/`` (top level)
-        4. No match, categorisation on    → ``output/<Category>/``
-        5. No match, categorisation off   → ``output/Unsorted/``
-        """
+    ) -> bool:
+        if not self._may_process():
+            return False
         emit("INFO", f"Processing: {file_path.name}")
 
-        # ── 1. Unsupported extension → Other ─────────────────────────────
-        if not is_supported(file_path):
-            try:
-                dest = safe_copy_then_delete(file_path, output_folder / "Other")
-                self._update_registry(file_path, dest, "Other")
-                emit("INFO", f"  ✓ (unsupported) → Other/{dest.name}")
-            except Exception as exc:
-                emit("ERROR", f"  ✗ Could not move '{file_path.name}' to Other: {exc}")
-            return
-
-        # ── 2. Category determination ─────────────────────────────────────
-        if self.config.enable_categorization:
-            category = self.categorizer.get_category(file_path)
-        else:
-            category = "Unsorted"
-
-        # ── 3. Selected-categories check ──────────────────────────────────
-        selected = self.config.selected_categories
-        if selected and category not in selected:
-            emit("INFO", f"  → Skipped (category '{category}' not selected).")
-            return
-
-        # ── 4. Preserve structure option ──────────────────────────────────
-        category_folder = output_folder / category
-        if self.config.preserve_structure:
-            for scan_root in self.config.scan_folders:
-                try:
-                    rel = file_path.relative_to(scan_root)
-                    category_folder = category_folder / rel.parent
-                    break
-                except ValueError:
-                    continue
+        route = self._category_route(file_path, root)
+        if route is None:
+            emit("INFO", "  → Skipped (excluded extension or unselected category).")
+            return True
+        category, category_folder = route
 
         # ── 5. Semantic keyword matching ──────────────────────────────────
-        dest_folder = category_folder   # default: no match
+        dest_folder = output_folder / category_folder
         matched_keyword: Optional[str] = None
 
-        if self._query_vectors is not None:
+        if self._query_vectors is not None and is_supported(file_path):
             try:
                 # ── Smart extraction: filename → start/end snippet → first 500 chars ──
                 # Step 1: Try filename alone first (fast, zero extraction cost)
@@ -581,24 +555,31 @@ class FileOrganizer:
                     else:
                         emit("INFO", "  → No keyword match above threshold.")
 
-                if matched_keyword is not None:
+                if matched_keyword and Path(matched_keyword).name == matched_keyword and matched_keyword != "..":
                     # Query-matched folder lives at OUTPUT root, not inside category
                     dest_folder = output_folder / matched_keyword
+                else:
+                    matched_keyword = None
 
             except Exception as exc:
                 emit("WARNING", f"  Text extraction/matching skipped for '{file_path.name}': {exc}")
 
         # ── 6. Move the file ──────────────────────────────────────────────
+        if not self._may_process():
+            return False
         try:
+            if not dest_folder.resolve().is_relative_to(output_folder):
+                raise ValueError(f"Destination escapes output folder: {dest_folder}")
             dest = safe_copy_then_delete(file_path, dest_folder)
             self._update_registry(file_path, dest, matched_keyword or category)
             emit("INFO", f"  ✓ → {dest.relative_to(output_folder)}")
         except Exception as exc:
             emit("ERROR", f"  ✗ Could not move '{file_path.name}': {exc}")
+        return True
 
     # ---- Empty-directory cleanup ─────────────────────────────────────────
 
-    def _cleanup_empty_dirs(self, folders: List[str]) -> int:
+    def _cleanup_empty_dirs(self, folders: List[str], output: Path) -> int:
         """
         Recursively remove empty directories inside each of *folders*.
 
@@ -608,15 +589,18 @@ class FileOrganizer:
         Returns the number of directories removed.
         """
         removed = 0
-        for root_str in folders:
-            root = Path(root_str)
-            if not root.is_dir():
+        roots = {Path(folder).resolve() for folder in folders}
+        for root in roots:
+            if not root.is_dir() or root.is_relative_to(output):
                 continue
             for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+                if self._cancel_event.is_set():
+                    return removed
                 dp = Path(dirpath)
-                if dp == root:
-                    continue   # never remove the scan root itself
                 try:
+                    resolved = dp.resolve()
+                    if resolved in roots or resolved.is_relative_to(output) or not resolved.is_relative_to(root):
+                        continue
                     if not any(dp.iterdir()):
                         dp.rmdir()
                         removed += 1
@@ -630,8 +614,7 @@ class FileOrganizer:
     def _update_registry(
         self, src: Path, dest: Path, category: str
     ) -> None:
-        """Upsert a file record in the registry DataFrame (thread-safe via GIL)."""
-        mask = self._registry["original_path"] == str(src)
+        """Upsert a file record in the registry DataFrame."""
         row = {
             "original_path": str(src),
             "current_path":  str(dest),
@@ -639,14 +622,16 @@ class FileOrganizer:
             "file_type":     dest.suffix.lower(),
             "category":      category,
         }
-        if mask.any():
-            for key, val in row.items():
-                self._registry.loc[mask, key] = val
-        else:
-            self._registry = pd.concat(
-                [self._registry, pd.DataFrame([row])],
-                ignore_index=True,
-            )
+        with self._registry_lock:
+            mask = self._registry["original_path"] == str(src)
+            if mask.any():
+                for key, val in row.items():
+                    self._registry.loc[mask, key] = val
+            else:
+                self._registry = pd.concat(
+                    [self._registry, pd.DataFrame([row])],
+                    ignore_index=True,
+                )
 
     def _load_registry(self) -> pd.DataFrame:
         """Load the pickle registry, or return an empty DataFrame."""

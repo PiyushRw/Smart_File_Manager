@@ -22,18 +22,11 @@ import logging
 import sys
 from pathlib import Path
 
-# ── sys.path fix ─────────────────────────────────────────────────────────────
-# This file lives inside the package folder itself.  To allow
-# "import <package_folder_name>" from outside, we add the PARENT of this
-# folder to sys.path.  We also add THIS folder so that direct
-# "from config import ..." fallback imports work when running run.py directly.
-_HERE = Path(__file__).resolve().parent          # …/smart file manager
-_PARENT = _HERE.parent                           # parent directory
-for _p in (_PARENT, _HERE):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
-_PKG_NAME = _HERE.name                           # folder name = package name
-# ─────────────────────────────────────────────────────────────────────────────
+# Use the same package imports in both script and module mode.
+if not __package__:
+    _here = Path(__file__).resolve().parent
+    sys.path.insert(0, str(_here.parent))
+    __package__ = _here.name
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -104,12 +97,12 @@ def main() -> None:
     args = parser.parse_args()
 
     # ── Logging ──────────────────────────────────────────────────────────
-    from utils import setup_logging  # type: ignore[import]
+    from .utils import setup_logging
     level = logging.DEBUG if args.debug else logging.INFO
     setup_logging(log_file=args.log_file, level=level)
 
     # ── Config ───────────────────────────────────────────────────────────
-    from config import AppConfig  # type: ignore[import]
+    from .config import AppConfig
     config_path = Path(args.config) if args.config else None
     config = AppConfig.load(config_path) if config_path else AppConfig.load()
 
@@ -123,6 +116,8 @@ def main() -> None:
     if args.no_categorize:
         config.enable_categorization = False
     if args.workers is not None:
+        if args.workers < 1:
+            parser.error("--workers must be at least 1.")
         config.max_workers = args.workers
 
     # ── GUI or CLI ────────────────────────────────────────────────────────
@@ -132,7 +127,10 @@ def main() -> None:
         if not config.output_folder:
             parser.error("CLI mode requires an --output folder.")
 
-        from logic import FileOrganizer  # type: ignore[import]
+        reconfigure = getattr(sys.stdout, "reconfigure", None)
+        if reconfigure:
+            reconfigure(errors="backslashreplace")
+        from .logic import FileOrganizer
         organizer = FileOrganizer(config)
 
         query = args.query.strip()
@@ -146,7 +144,7 @@ def main() -> None:
         sys.exit(0)
 
     else:
-        from gui import launch  # type: ignore[import]
+        from .gui import launch
         launch(config)
 
 
