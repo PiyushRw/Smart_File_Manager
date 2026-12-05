@@ -14,7 +14,8 @@ class PipelineTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        # Windows temp paths can use an 8.3 alias; the organizer resolves its paths.
+        self.root = Path(tmp.name).resolve()
         self.source = self.root / "input"
         self.output = self.source / "output"
         self.source.mkdir()
